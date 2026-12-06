@@ -12,7 +12,7 @@ A native app (Rust/egui) that turns a PS Vita game **you own** into native x86-6
 - About 20 minutes once to build Vita3K: `tools/setup-vita3k.sh`
 
 ## Install
-1. Download `PSVita-Recomp-Studio-Linux.tar.xz` from **Releases** and extract it, or clone this repo and build: `cd source && cargo build --release`, then copy `source/target/release/vita-recomp-studio` to the top folder.
+1. Download `PSVita-Recomp-Studio-Linux.tar.xz` from **Releases** and extract it into a folder without a leading dot in its path (Ghidra refuses hidden folders), or clone this repo and build: `cd source && cargo build --release`, then copy `source/target/release/vita-recomp-studio` to the top folder.
 2. Run `tools/setup-vita3k.sh` once. It downloads Vita3K at the tested version, applies `tools/vita3k-recomp.patch` and builds it into `source/vita3k/build/bin`.
 3. Start `./vita-recomp-studio`, then use **Import VPK…**, **Decompile (Ghidra)**, **Recompile & build** and **Play**. The first decompile downloads the vitasdk function names (vita-headers).
 
