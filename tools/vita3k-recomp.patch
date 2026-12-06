@@ -1,0 +1,1104 @@
+diff --git a/vita3k/app/src/app_init.cpp b/vita3k/app/src/app_init.cpp
+index 6fa52fd..cfe6091 100644
+--- a/vita3k/app/src/app_init.cpp
++++ b/vita3k/app/src/app_init.cpp
+@@ -94,7 +94,7 @@ static overlay::button_states poll_overlay_input(EmuEnvState &emuenv) {
+     std::lock_guard<std::mutex> lock(emuenv.ctrl.mutex);
+ 
+     auto &kb = emuenv.ctrl.keyboard_state;
+-    buttons |= kb.buttons_ext;
++    buttons |= kb.buttons_ext | auto_input_buttons();
+     axes[0] += kb.axes[0];
+     axes[1] += kb.axes[1];
+     axes[2] += kb.axes[2];
+diff --git a/vita3k/app/src/session_controller.cpp b/vita3k/app/src/session_controller.cpp
+index 2d03961..01ad4ad 100644
+--- a/vita3k/app/src/session_controller.cpp
++++ b/vita3k/app/src/session_controller.cpp
+@@ -15,6 +15,10 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#include <chrono>
++#include <cstdlib>
++#include <thread>
++#include <unistd.h>
+ #include <app/functions.h>
+ #include <app/session_controller.h>
+ 
+@@ -275,6 +279,14 @@ void AppSessionController::set_phase(const AppSessionPhase next_phase) {
+ 
+     LOG_DEBUG("App session phase: {} -> {}", to_string(current), to_string(next_phase));
+     current_phase.store(next_phase, std::memory_order_release);
++
++    // A game thread that never leaves its own loop would keep the process alive after the window closes
++    if (next_phase == AppSessionPhase::Stopping && getenv("VITA_RECOMP_LIB"))
++        std::thread([] {
++            std::this_thread::sleep_for(std::chrono::seconds(8));
++            LOG_WARN("The game didn't stop in 8 seconds: exiting");
++            _exit(0);
++        }).detach();
+ }
+ 
+ void AppSessionController::reset_session_tracking() {
+diff --git a/vita3k/cpu/CMakeLists.txt b/vita3k/cpu/CMakeLists.txt
+index 3687a52..b84848e 100644
+--- a/vita3k/cpu/CMakeLists.txt
++++ b/vita3k/cpu/CMakeLists.txt
+@@ -10,6 +10,7 @@ src/arm.cpp
+ src/disasm.cpp
+ src/cpu.cpp
+ src/dynarmic_cpu.cpp
++src/recomp_cpu.cpp
+ )
+ 
+ add_library(
+@@ -20,6 +21,7 @@ ${SOURCE_LIST}
+ 
+ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SOURCE_LIST})
+ 
+-target_include_directories(cpu PUBLIC include)
++target_include_directories(cpu PUBLIC include ${CMAKE_CURRENT_SOURCE_DIR}/../../../runtime)
++target_link_libraries(cpu PRIVATE ${CMAKE_DL_LIBS})
+ target_link_libraries(cpu PUBLIC mem util)
+ target_link_libraries(cpu PRIVATE dynarmic capstone merry::mcl)
+diff --git a/vita3k/cpu/include/cpu/impl/recomp_cpu.h b/vita3k/cpu/include/cpu/impl/recomp_cpu.h
+new file mode 100644
+index 0000000..74d555e
+--- /dev/null
++++ b/vita3k/cpu/include/cpu/impl/recomp_cpu.h
+@@ -0,0 +1,64 @@
++// PSVita Recomp Studio: a CPU backend that runs the game's recompiled native code (a shared
++// library the Studio builds), with Dynarmic for code the recompiler didn't cover.
++#pragma once
++
++#include <cpu/impl/dynarmic_cpu.h>
++#include <cpu/state.h>
++
++#include <csetjmp>
++#include <memory>
++
++extern "C" {
++#include "vrt.h"
++}
++
++// Whether a recompiled game library is loaded (VITA_RECOMP_LIB names it)
++bool recomp_available(MemState &mem);
++
++class RecompCPU : public CPUState {
++public:
++    RecompCPU(MemState &mem, SceUID thread_id, std::size_t processor_id, bool cpu_opt);
++    ~RecompCPU() override;
++
++    GuestExit run(RunMode mode) override;
++    void request_stop() override;
++    void invalidate_jit_cache(Address start, size_t length) override;
++    void clear_exclusive() override;
++
++    uint32_t get_reg(uint8_t idx) override;
++    void set_reg(uint8_t idx, uint32_t val) override;
++    uint32_t get_cpsr() override;
++    void set_cpsr(uint32_t val) override;
++    uint32_t get_tpidruro() override;
++    void set_tpidruro(uint32_t val) override;
++    uint32_t get_tpidrurw() override;
++    void set_tpidrurw(uint32_t val) override;
++    float get_float_reg(uint8_t idx) override;
++    void set_float_reg(uint8_t idx, float val) override;
++    uint32_t get_fpscr() override;
++    void set_fpscr(uint32_t val) override;
++    CPUContext get_context() override;
++    void set_context(const CPUContext &ctx) override;
++    void set_log_code(bool log) override;
++    void set_log_mem(bool log) override;
++    bool get_log_mem() override;
++
++    // Called by the recompiled code (through vr_host)
++    void call(uint32_t target);
++    void import(uint32_t stub_addr);
++    // Leaves the recompiled code back to run(): the thread ends or the guest faulted
++    [[noreturn]] void leave(int why);
++
++    VCtx ctx{};
++
++    // Runs the guest function at target on Dynarmic until it returns
++    void fallback_call(uint32_t target, bool miss = true);
++
++private:
++    std::unique_ptr<DynarmicCPU> jit;
++    std::jmp_buf *exit_jb = nullptr;
++    // T bit and mode bits of the CPSR (the flags live in ctx.reg)
++    uint32_t cpsr_rest = 0x10;
++    // Runs Dynarmic from the current registers
++    GuestExit jit_run(RunMode mode);
++};
+diff --git a/vita3k/cpu/include/cpu/state.h b/vita3k/cpu/include/cpu/state.h
+index 3173480..96371e1 100644
+--- a/vita3k/cpu/include/cpu/state.h
++++ b/vita3k/cpu/include/cpu/state.h
+@@ -24,6 +24,7 @@
+ #include <util/types.h>
+ 
+ #include <atomic>
++#include <functional>
+ #include <initializer_list>
+ #include <optional>
+ #include <string>
+@@ -39,6 +40,13 @@ struct CPUState {
+ 
+     // The return address a guest call gets in LR. Execution stops there.
+     Address return_pc = 0;
++    // Where guest code the recompiled code runs on the CPU emulator returns to
++    Address fallback_return_pc = 0;
++    // Set by the kernel for code that can't stop for a kernel call (the recompiled code of the
++    // PSVita Recomp Studio): runs the import of nid in place, and holds the thread there while
++    // something (pause, debugger, suspend) holds it. Both return false when the thread ends.
++    std::function<bool(uint32_t nid)> inline_import;
++    std::function<bool()> inline_hold;
+ 
+     // Set by the kubridge fault handler from a signal, read by the CPU after it halts
+     std::atomic<bool> abort_pending{ false };
+diff --git a/vita3k/cpu/src/cpu.cpp b/vita3k/cpu/src/cpu.cpp
+index a8b473a..db8589c 100644
+--- a/vita3k/cpu/src/cpu.cpp
++++ b/vita3k/cpu/src/cpu.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include <cpu/disasm/functions.h>
+ #include <cpu/impl/dynarmic_cpu.h>
++#include <cpu/impl/recomp_cpu.h>
+ #include <cpu/state.h>
+ #include <mem/ptr.h>
+ #include <util/types.h>
+@@ -32,7 +33,11 @@ CPUState::CPUState(MemState &mem, SceUID thread_id, std::size_t processor_id)
+     , processor_id(processor_id) {}
+ 
+ CPUStatePtr init_cpu(bool cpu_opt, SceUID thread_id, std::size_t processor_id, MemState &mem) {
+-    CPUStatePtr cpu = std::make_unique<DynarmicCPU>(mem, thread_id, processor_id, cpu_opt);
++    CPUStatePtr cpu;
++    if (recomp_available(mem))
++        cpu = std::make_unique<RecompCPU>(mem, thread_id, processor_id, cpu_opt);
++    else
++        cpu = std::make_unique<DynarmicCPU>(mem, thread_id, processor_id, cpu_opt);
+     if (!init(cpu->disasm))
+         return nullptr;
+     return cpu;
+diff --git a/vita3k/cpu/src/dynarmic_cpu.cpp b/vita3k/cpu/src/dynarmic_cpu.cpp
+index aed4eda..7c0b569 100644
+--- a/vita3k/cpu/src/dynarmic_cpu.cpp
++++ b/vita3k/cpu/src/dynarmic_cpu.cpp
+@@ -121,7 +121,37 @@ public:
+         LOG_TRACE("{} ({}): {} {}", log_hex(self_), self.cpu.thread_id, log_hex(address), disassembly);
+     }
+ 
++    // VITA_TRACE_RANGE=<lo>-<hi> (hex): each instruction there logs pc and r0-r12, sp, lr to
++    // VITA_TRACE_FILE (the same format the recompiler's VR_TRACE code writes), for diffing the two
++    static void TraceRegs(uint64_t slot_pc, uint64_t a, uint64_t b) {
++        static thread_local uint32_t regs[16];
++        const uint32_t slot = slot_pc >> 32;
++        regs[slot * 2] = static_cast<uint32_t>(a);
++        regs[slot * 2 + 1] = static_cast<uint32_t>(b);
++        if (slot == 7) {
++            static FILE *f = fopen(getenv("VITA_TRACE_FILE") ? getenv("VITA_TRACE_FILE") : "/tmp/vita_trace_emu.txt", "w");
++            fprintf(f, "T %08x", static_cast<uint32_t>(slot_pc));
++            for (int i = 0; i < 16; i++)
++                fprintf(f, " %08x", regs[i]);
++            fputc('\n', f);
++        }
++    }
++
+     void PreCodeTranslationHook(bool is_thumb, Dynarmic::A32::VAddr pc, Dynarmic::A32::IREmitter &ir) override {
++        static const std::pair<uint32_t, uint32_t> trace_range = [] {
++            unsigned lo = 0, hi = 0;
++            if (const char *r = getenv("VITA_TRACE_RANGE"))
++                sscanf(r, "%x-%x", &lo, &hi);
++            return std::pair<uint32_t, uint32_t>(lo, hi);
++        }();
++        if (pc >= trace_range.first && pc < trace_range.second) {
++            using R = Dynarmic::A32::Reg;
++            auto reg = [&](int i) { return ir.ZeroExtendWordToLong(ir.GetRegister(static_cast<R>(i))); };
++            // slots: (r0 r1) (r2 r3) ... (r12 sp) (lr pc)
++            for (uint64_t s = 0; s < 7; s++)
++                ir.CallHostFunction(&TraceRegs, ir.Imm64((s << 32) | pc), reg(2 * s), reg(2 * s + 1));
++            ir.CallHostFunction(&TraceRegs, ir.Imm64((7ull << 32) | pc), reg(14), ir.Imm64(pc));
++        }
+         if (cpu.log_code) {
+             ir.CallHostFunction(&TraceInstruction, ir.Imm64(reinterpret_cast<uint64_t>(this)), ir.Imm64(pc), ir.Imm64(is_thumb));
+         }
+diff --git a/vita3k/cpu/src/recomp_cpu.cpp b/vita3k/cpu/src/recomp_cpu.cpp
+new file mode 100644
+index 0000000..22ca6b6
+--- /dev/null
++++ b/vita3k/cpu/src/recomp_cpu.cpp
+@@ -0,0 +1,444 @@
++// PSVita Recomp Studio: runs the game's recompiled code (see recomp_cpu.h).
++#include <cpu/impl/recomp_cpu.h>
++
++#include <xmmintrin.h>
++
++#include <cpu/disasm/functions.h>
++#include <mem/ptr.h>
++#include <util/log.h>
++
++#include <dlfcn.h>
++
++#include <algorithm>
++#include <bit>
++#include <cstdio>
++#include <cstdlib>
++#include <atomic>
++#include <chrono>
++#include <mutex>
++#include <unordered_set>
++#include <vector>
++
++namespace {
++
++// Ghidra register-space offsets the recompiled code uses
++constexpr uint32_t OFF_R0 = 32, OFF_NG = 96, OFF_ZR = 97, OFF_CY = 98, OFF_OV = 99, OFF_Q = 106, OFF_GE1 = 107;
++constexpr uint32_t OFF_FPSCR = 180, OFF_S0 = 768;
++constexpr uint32_t OFF_CR0 = 512, OFF_CR13 = 564;
++
++struct Table {
++    bool tried = false;
++    bool ok = false;
++    uint32_t base = 0, end = 0;
++    std::vector<void (*)(VCtx *)> fns; // by (addr - base) / 2
++    std::vector<uint8_t> thumb;
++    FILE *misses = nullptr;
++    std::mutex miss_mutex;
++    std::unordered_set<uint32_t> missed;
++};
++Table g_table;
++std::mutex g_table_mutex;
++
++inline RecompCPU &cpu_of(VCtx *c) {
++    return *static_cast<RecompCPU *>(c->cpu);
++}
++
++void host_call(VCtx *c, u32 target) {
++    cpu_of(c).call(target);
++}
++void host_import(VCtx *c, u32 stub) {
++    cpu_of(c).import(stub);
++}
++u32 host_mrc(VCtx *c, u32 cp, u32 opc1, u32 opc2, u32 crn, u32 crm) {
++    // TPIDRURO (thread ID register the kernel sets) and TPIDRURW: MRC p15, 0, Rt, c13, c0, 3 / 2
++    if (cp == 15 && opc1 == 0 && crn == OFF_CR13 && crm == OFF_CR0) {
++        if (opc2 == 3)
++            return c->tpidruro;
++        if (opc2 == 2)
++            return c->tpidrurw;
++    }
++    LOG_WARN("recomp: unhandled MRC p{}, {}, c?, c?, {} (crn off {}, crm off {})", cp, opc1, opc2, crn, crm);
++    return 0;
++}
++int host_emulate(VCtx *c, u32 target);
++// VITA_RECOMP_OFF ranges [lo, hi)
++std::vector<std::pair<uint32_t, uint32_t>> g_off;
++void host_unimpl(VCtx *c, u32 addr) {
++    LOG_ERROR("recomp: unimplemented p-code at 0x{:08X}", addr);
++}
++
++inline void (*lookup(uint32_t addr))(VCtx *) {
++    addr &= ~1u;
++    if (addr < g_table.base || addr >= g_table.end)
++        return nullptr;
++    return g_table.fns[(addr - g_table.base) >> 1];
++}
++
++// A Thumb address whose function was decoded as ARM (a misread): its native code is wrong
++inline bool misread(uint32_t target) {
++    const uint32_t a = target & ~1u;
++    return (target & 1) && a >= g_table.base && a < g_table.end && g_table.fns[(a - g_table.base) >> 1] && !g_table.thumb[(a - g_table.base) >> 1];
++}
++
++void note_miss(uint32_t target) {
++    std::lock_guard<std::mutex> lock(g_table.miss_mutex);
++    if (!g_table.missed.insert(target).second)
++        return;
++    if (g_table.misses) {
++        fprintf(g_table.misses, misread(target) ? "0x%08X !\n" : "0x%08X\n", target);
++        fflush(g_table.misses);
++    }
++}
++
++} // namespace
++
++bool recomp_available(MemState &mem) {
++    std::lock_guard<std::mutex> lock(g_table_mutex);
++    if (g_table.tried)
++        return g_table.ok;
++    g_table.tried = true;
++    const char *lib = getenv("VITA_RECOMP_LIB");
++    if (!lib || !*lib)
++        return false;
++    if (mem.use_page_table) {
++        LOG_ERROR("recomp: the page-table memory mode is on, so the recompiled code can't run");
++        return false;
++    }
++    void *h = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
++    if (!h) {
++        LOG_ERROR("recomp: can't load {}: {}", lib, dlerror());
++        return false;
++    }
++    auto *table = static_cast<const VFuncEntry *>(dlsym(h, "vr_table"));
++    auto *count = static_cast<const unsigned *>(dlsym(h, "vr_table_count"));
++    auto *host = static_cast<VHost *>(dlsym(h, "vr_host"));
++    if (!table || !count || !host || *count == 0) {
++        LOG_ERROR("recomp: {} has no function table", lib);
++        return false;
++    }
++    host->call = host_call;
++    host->import = host_import;
++    host->mrc = host_mrc;
++    host->unimpl = host_unimpl;
++    host->emulate = host_emulate;
++    // VITA_RECOMP_OFF=<lo>-<hi>[,<lo>-<hi>...] (hex): functions starting there run on the CPU emulator
++    if (const char *off = getenv("VITA_RECOMP_OFF")) {
++        uint32_t all_lo = UINT32_MAX, all_hi = 0;
++        for (const char *p = off; *p;) {
++            unsigned lo = 0, hi = 0;
++            int used = 0;
++            if (sscanf(p, "%x-%x%n", &lo, &hi, &used) != 2 || hi <= lo)
++                break;
++            g_off.emplace_back(lo, hi);
++            all_lo = std::min<uint32_t>(all_lo, lo);
++            all_hi = std::max<uint32_t>(all_hi, hi);
++            LOG_INFO("recomp: functions 0x{:08X}-0x{:08X} run on the emulator", lo, hi);
++            p += used;
++            if (*p != ',')
++                break;
++            p++;
++        }
++        if (!g_off.empty()) {
++            host->off_lo = all_lo;
++            host->off_len = all_hi - all_lo;
++        }
++    }
++    const unsigned n = *count;
++    uint32_t lo = UINT32_MAX, hi = 0;
++    for (unsigned i = 0; i < n; i++) {
++        lo = std::min(lo, table[i].addr & ~1u);
++        hi = std::max(hi, (table[i].addr & ~1u) + 2);
++    }
++    g_table.base = lo;
++    g_table.end = hi;
++    g_table.fns.assign((hi - lo) / 2, nullptr);
++    g_table.thumb.assign((hi - lo) / 2, 0);
++    for (unsigned i = 0; i < n; i++) {
++        const uint32_t k = ((table[i].addr & ~1u) - lo) / 2;
++        g_table.fns[k] = table[i].fn;
++        g_table.thumb[k] = static_cast<uint8_t>(table[i].thumb);
++    }
++    if (const char *m = getenv("VITA_RECOMP_MISSES"))
++        g_table.misses = fopen(m, "a");
++    g_table.ok = true;
++    LOG_INFO("recomp: {} recompiled functions from {} (0x{:08X}-0x{:08X})", n, lib, lo, hi);
++    return true;
++}
++
++RecompCPU::RecompCPU(MemState &mem, SceUID thread_id, std::size_t processor_id, bool cpu_opt)
++    : CPUState(mem, thread_id, processor_id)
++    , jit(std::make_unique<DynarmicCPU>(mem, thread_id, processor_id, cpu_opt)) {
++    ctx.mem = reinterpret_cast<u8 *>(mem.memory.get());
++    ctx.cpu = this;
++    init(jit->disasm);
++}
++
++RecompCPU::~RecompCPU() = default;
++
++// ---- registers: ctx.reg is the master copy, Dynarmic gets it for each run
++
++uint32_t RecompCPU::get_reg(uint8_t idx) {
++    uint32_t v;
++    memcpy(&v, ctx.reg + OFF_R0 + 4 * idx, 4);
++    return v;
++}
++void RecompCPU::set_reg(uint8_t idx, uint32_t val) {
++    memcpy(ctx.reg + OFF_R0 + 4 * idx, &val, 4);
++}
++uint32_t RecompCPU::get_cpsr() {
++    const u8 *r = ctx.reg;
++    uint32_t v = cpsr_rest & ~(0xF8000000u | 0x000F0000u);
++    v |= (r[OFF_NG] & 1u) << 31 | (r[OFF_ZR] & 1u) << 30 | (r[OFF_CY] & 1u) << 29 | (r[OFF_OV] & 1u) << 28 | (r[OFF_Q] & 1u) << 27;
++    for (int i = 0; i < 4; i++)
++        v |= (r[OFF_GE1 + i] & 1u) << (16 + i);
++    return v;
++}
++void RecompCPU::set_cpsr(uint32_t v) {
++    u8 *r = ctx.reg;
++    r[OFF_NG] = (v >> 31) & 1;
++    r[OFF_ZR] = (v >> 30) & 1;
++    r[OFF_CY] = (v >> 29) & 1;
++    r[OFF_OV] = (v >> 28) & 1;
++    r[OFF_Q] = (v >> 27) & 1;
++    for (int i = 0; i < 4; i++)
++        r[OFF_GE1 + i] = (v >> (16 + i)) & 1;
++    cpsr_rest = v;
++}
++uint32_t RecompCPU::get_tpidruro() { return ctx.tpidruro; }
++void RecompCPU::set_tpidruro(uint32_t val) { ctx.tpidruro = val; }
++uint32_t RecompCPU::get_tpidrurw() { return ctx.tpidrurw; }
++void RecompCPU::set_tpidrurw(uint32_t val) { ctx.tpidrurw = val; }
++float RecompCPU::get_float_reg(uint8_t idx) {
++    float f;
++    memcpy(&f, ctx.reg + OFF_S0 + 4 * idx, 4);
++    return f;
++}
++void RecompCPU::set_float_reg(uint8_t idx, float val) {
++    memcpy(ctx.reg + OFF_S0 + 4 * idx, &val, 4);
++}
++uint32_t RecompCPU::get_fpscr() {
++    uint32_t v;
++    memcpy(&v, ctx.reg + OFF_FPSCR, 4);
++    return v;
++}
++void RecompCPU::set_fpscr(uint32_t val) {
++    memcpy(ctx.reg + OFF_FPSCR, &val, 4);
++}
++
++CPUContext RecompCPU::get_context() {
++    CPUContext c;
++    for (uint8_t i = 0; i < arm::CORE_REG_COUNT; i++)
++        c.cpu_registers[i] = get_reg(i);
++    memcpy(c.fpu_registers.data(), ctx.reg + OFF_S0, sizeof(float) * c.fpu_registers.size());
++    c.cpsr = get_cpsr();
++    c.fpscr = get_fpscr();
++    c.tpidrurw = ctx.tpidrurw;
++    return c;
++}
++void RecompCPU::set_context(const CPUContext &c) {
++    for (uint8_t i = 0; i < arm::CORE_REG_COUNT; i++)
++        set_reg(i, c.cpu_registers[i]);
++    memcpy(ctx.reg + OFF_S0, c.fpu_registers.data(), sizeof(float) * c.fpu_registers.size());
++    set_cpsr(c.cpsr);
++    set_fpscr(c.fpscr);
++    ctx.tpidrurw = c.tpidrurw;
++}
++
++void RecompCPU::set_log_code(bool log) { jit->set_log_code(log); }
++void RecompCPU::set_log_mem(bool log) { jit->set_log_mem(log); }
++bool RecompCPU::get_log_mem() { return jit->get_log_mem(); }
++void RecompCPU::invalidate_jit_cache(Address start, size_t length) { jit->invalidate_jit_cache(start, length); }
++void RecompCPU::clear_exclusive() {
++    ctx.excl_valid = 0;
++    jit->clear_exclusive();
++}
++void RecompCPU::request_stop() {
++    // Recompiled code holds at its next system call (inline_import); Dynarmic stops as usual
++    jit->request_stop();
++}
++
++// Time spent in Dynarmic, against the time since the first run, logged every 10 s
++static std::atomic<uint64_t> g_jit_ns{ 0 }, g_jit_runs{ 0 };
++static const auto g_start = std::chrono::steady_clock::now();
++static std::atomic<int64_t> g_next_report{ 10 };
++
++GuestExit RecompCPU::jit_run(RunMode mode) {
++    const auto t0 = std::chrono::steady_clock::now();
++    struct Account {
++        std::chrono::steady_clock::time_point t0;
++        ~Account() {
++            const auto t1 = std::chrono::steady_clock::now();
++            g_jit_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
++            g_jit_runs++;
++            const int64_t secs = std::chrono::duration_cast<std::chrono::seconds>(t1 - g_start).count();
++            int64_t next = g_next_report.load();
++            if (secs >= next && g_next_report.compare_exchange_strong(next, next + 10)) {
++                LOG_INFO("recomp stats: {} s, emulator ran {:.1f} s of CPU time in {} runs, {} addresses missed", secs, g_jit_ns.load() / 1e9, g_jit_runs.load(), g_table.missed.size());
++            }
++        }
++    } account{ t0 };
++    CPUContext c = get_context();
++    jit->set_context(c);
++    jit->set_tpidruro(ctx.tpidruro);
++    const GuestExit e = jit->run(mode);
++    set_context(jit->get_context());
++    ctx.tpidruro = jit->get_tpidruro();
++    // the PC keeps its Thumb state in the CPSR
++    return e;
++}
++
++// ---- running
++
++// Guest threads run with FPSCR FZ | DN (and NEON always flushes): native code gets the x86
++// equivalent, FTZ | DAZ in MXCSR. HLE code (imports) runs with the host's own mode.
++namespace {
++constexpr unsigned MXCSR_FTZ_DAZ = 0x8040;
++struct HostFP {
++    unsigned saved = _mm_getcsr();
++    HostFP() { _mm_setcsr(saved & ~MXCSR_FTZ_DAZ); }
++    ~HostFP() { _mm_setcsr(saved); }
++};
++} // namespace
++
++GuestExit RecompCPU::run(RunMode mode) {
++    if (mode == RunMode::single_step)
++        return jit_run(mode);
++    std::jmp_buf jb;
++    std::jmp_buf *const outer = exit_jb;
++    exit_jb = &jb;
++    const u32 depth = ctx.depth;
++    const unsigned host_csr = _mm_getcsr();
++    _mm_setcsr(host_csr | MXCSR_FTZ_DAZ);
++    if (const int why = setjmp(jb)) {
++        _mm_setcsr(host_csr);
++        exit_jb = outer;
++        ctx.depth = depth;
++        if (why == 3)
++            return { GuestExit::Kind::returned, get_reg(0) };
++        return why == 2 ? GuestExit{ GuestExit::Kind::fault } : GuestExit{ GuestExit::Kind::stopped };
++    }
++    while (true) {
++        const uint32_t pc = get_pc() | (is_thumb_mode() ? 1u : 0u);
++        if (pc == return_pc) {
++            _mm_setcsr(host_csr);
++            exit_jb = outer;
++            return { GuestExit::Kind::returned, get_reg(0) };
++        }
++        void (*fn)(VCtx *) = misread(pc) ? nullptr : lookup(pc);
++        if (!fn) {
++            // Not recompiled here (or resuming after an import Dynarmic stopped for): Dynarmic
++            // runs until it stops, as without the recompiled code
++            _mm_setcsr(host_csr);
++            exit_jb = outer;
++            return jit_run(mode);
++        }
++        const uint32_t lr = get_lr();
++        fn(&ctx);
++        set_pc(lr);
++    }
++}
++
++void RecompCPU::leave(int why) {
++    std::longjmp(*exit_jb, why);
++}
++
++// VITA_RECOMP_LOGLR=<lo>-<hi> (hex): logs the indirect calls made from there
++static const std::pair<unsigned, unsigned> g_loglr = [] {
++    unsigned lo = 0, hi = 0;
++    if (const char *e = getenv("VITA_RECOMP_LOGLR"))
++        sscanf(e, "%x-%x", &lo, &hi);
++    return std::make_pair(lo, hi);
++}();
++
++void RecompCPU::call(uint32_t target) {
++    if (g_loglr.second) [[unlikely]] {
++        const uint32_t lr = get_lr() & ~1u;
++        if (lr >= g_loglr.first && lr < g_loglr.second)
++            LOG_INFO("recomp: call 0x{:08X} from 0x{:08X} native {}", target, lr, !misread(target) && lookup(target) != nullptr);
++    }
++    if (void (*fn)(VCtx *) = misread(target) ? nullptr : lookup(target)) {
++        fn(&ctx);
++        return;
++    }
++    fallback_call(target);
++}
++
++static const bool g_debug = getenv("VITA_RECOMP_DEBUG") != nullptr;
++
++namespace {
++int host_emulate(VCtx *c, u32 target) {
++    const uint32_t a = target & ~1u;
++    for (const auto &[lo, hi] : g_off) {
++        if (a >= lo && a < hi) {
++            cpu_of(c).fallback_call(target, false);
++            return 1;
++        }
++    }
++    return 0;
++}
++} // namespace
++
++void RecompCPU::fallback_call(uint32_t target, bool miss) {
++    if (miss)
++        note_miss(target);
++    if (g_debug)
++        LOG_INFO("recomp: thread {} -> emulator at 0x{:08X} (lr 0x{:08X} sp 0x{:08X} r0 0x{:08X})", thread_id, target, get_lr(), get_sp(), get_reg(0));
++    const uint32_t lr = get_lr();
++    set_lr(fallback_return_pc);
++    // without a Thumb bit, the table says (Ghidra's direct branch targets have none)
++    if (!(target & 1) && target >= g_table.base && target < g_table.end && g_table.thumb[((target & ~1u) - g_table.base) >> 1])
++        target |= 1;
++    set_pc(target);
++    while (true) {
++        const GuestExit e = jit_run(RunMode::run);
++        switch (e.kind) {
++        case GuestExit::Kind::returned:
++            if (g_debug)
++                LOG_INFO("recomp: thread {} <- emulator from 0x{:08X} at pc 0x{:08X} r0 0x{:08X} sp 0x{:08X}", thread_id, target, get_pc(), get_reg(0), get_sp());
++            if (const uint32_t at = get_pc() & ~1u, fb = fallback_return_pc & ~1u; at >= fb && at < fb + 8) {
++                set_lr(lr);
++                return;
++            }
++            // it returned to the thread's own return point: the thread's function ended there
++            set_pc(return_pc);
++            leave(3);
++        case GuestExit::Kind::import:
++            if (g_debug)
++                LOG_INFO("recomp: thread {}   emulator import nid 0x{:08X} at pc 0x{:08X} lr 0x{:08X}", thread_id, e.value, get_pc(), get_lr());
++            {
++                HostFP host;
++                if (!inline_import || !inline_import(e.value))
++                    goto stop;
++            }
++            break;
++        case GuestExit::Kind::stopped:
++            {
++                HostFP host;
++                if (!inline_hold || !inline_hold())
++                    goto stop;
++            }
++            break;
++        case GuestExit::Kind::fault:
++            leave(2);
++        }
++    }
++stop:
++    leave(1);
++}
++
++void RecompCPU::import(uint32_t stub) {
++    const uint32_t *w = Ptr<uint32_t>(stub).get(mem);
++    if (w[0] == arm::ARM_SVC && w[1] == arm::ARM_MOV_PC_LR) {
++        // an HLE function: run it here, its result goes to r0/r1 or s0
++        bool ok;
++        {
++            HostFP host;
++            ok = inline_import && inline_import(w[2]);
++        }
++        if (!ok)
++            leave(1);
++        return;
++    }
++    // linked to another module's export: Dynarmic runs the stub and what it jumps to
++    fallback_call(stub);
++}
+diff --git a/vita3k/ctrl/include/ctrl/functions.h b/vita3k/ctrl/include/ctrl/functions.h
+index 723a09a..9ae7177 100644
+--- a/vita3k/ctrl/include/ctrl/functions.h
++++ b/vita3k/ctrl/include/ctrl/functions.h
+@@ -26,6 +26,8 @@
+ 
+ std::array<ControllerBinding, 15> get_controller_bindings_ext(EmuEnvState &emuenv);
+ SceCtrlExternalInputMode get_type_of_controller(CtrlState &state, int port);
++// Buttons VITA_AUTO_INPUT presses now (unattended testing)
++SceUInt32 auto_input_buttons();
+ // Reads the pad the way sceCtrlPeekBufferPositive does, without a guest call.
+ SceUInt32 ctrl_peek_buttons(EmuEnvState &emuenv, int port);
+ int ctrl_get(const SceUID thread_id, EmuEnvState &emuenv, int port, SceCtrlData2 *pData, SceUInt32 count, bool negative, bool is_peek, bool is_v2, bool from_ext);
+diff --git a/vita3k/ctrl/src/ctrl.cpp b/vita3k/ctrl/src/ctrl.cpp
+index 30e4606..64f64b2 100644
+--- a/vita3k/ctrl/src/ctrl.cpp
++++ b/vita3k/ctrl/src/ctrl.cpp
+@@ -27,6 +27,9 @@
+ #include <util/log.h>
+ 
+ #include <algorithm>
++#include <chrono>
++#include <string>
++#include <vector>
+ 
+ void update_keyboard_state(EmuEnvState &emuenv, const std::function<bool(input::PhysicalKeyCode)> &key_held) {
+     const auto &cfg = emuenv.cfg;
+@@ -305,6 +308,50 @@ static void apply_controller(EmuEnvState &emuenv, uint32_t *buttons, float axes[
+     axes[3] += axis_to_axis(SDL_GetGamepadAxis(controller, static_cast<SDL_GamepadAxis>(axis_binds[3])), analog_multiplier);
+ }
+ 
++// VITA_AUTO_INPUT="<sec>:<button>[,...]" (e.g. "25:start,32:cross"): presses each button for a
++// quarter second at that many seconds after start, for unattended testing. Buttons: start select
++// cross circle square triangle up down left right l r
++SceUInt32 auto_input_buttons() {
++    struct Press { double at; SceUInt32 button; };
++    static const auto start = std::chrono::steady_clock::now();
++    static const std::vector<Press> presses = [] {
++        std::vector<Press> v;
++        const char *env = getenv("VITA_AUTO_INPUT");
++        if (!env)
++            return v;
++        static const std::pair<const char *, SceUInt32> names[] = {
++            { "start", SCE_CTRL_START }, { "select", SCE_CTRL_SELECT }, { "cross", SCE_CTRL_CROSS }, { "circle", SCE_CTRL_CIRCLE },
++            { "square", SCE_CTRL_SQUARE }, { "triangle", SCE_CTRL_TRIANGLE }, { "up", SCE_CTRL_UP }, { "down", SCE_CTRL_DOWN },
++            { "left", SCE_CTRL_LEFT }, { "right", SCE_CTRL_RIGHT }, { "l", SCE_CTRL_L1 }, { "r", SCE_CTRL_R1 }
++        };
++        std::string str(env);
++        size_t pos = 0;
++        while (pos < str.size()) {
++            size_t end = str.find(',', pos);
++            if (end == std::string::npos)
++                end = str.size();
++            const std::string item = str.substr(pos, end - pos);
++            const size_t colon = item.find(':');
++            if (colon != std::string::npos) {
++                const std::string name = item.substr(colon + 1);
++                for (const auto &[n, b] : names)
++                    if (name == n)
++                        v.push_back({ atof(item.substr(0, colon).c_str()), b });
++            }
++            pos = end + 1;
++        }
++        return v;
++    }();
++    if (presses.empty())
++        return 0;
++    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++    SceUInt32 buttons = 0;
++    for (const Press &p : presses)
++        if (t >= p.at && t < p.at + 0.25)
++            buttons |= p.button;
++    return buttons;
++}
++
+ static void retrieve_ctrl_data(EmuEnvState &emuenv, int port, bool is_v2, bool negative, bool from_ext_function, SceUInt32 &buttons, SceUInt8 &lx, SceUInt8 &ly, SceUInt8 &rx, SceUInt8 &ry) {
+     std::lock_guard<std::mutex> guard(emuenv.ctrl.mutex);
+ 
+@@ -356,6 +403,8 @@ static void retrieve_ctrl_data(EmuEnvState &emuenv, int port, bool is_v2, bool n
+             apply_controller(emuenv, &buttons, axes.data(), controller.controller.get(), is_v2);
+         }
+     }
++    if (port == 1)
++        buttons |= auto_input_buttons();
+ 
+     reset_axes();
+ }
+diff --git a/vita3k/io/src/io.cpp b/vita3k/io/src/io.cpp
+index 0d08dc1..91dc2b4 100644
+--- a/vita3k/io/src/io.cpp
++++ b/vita3k/io/src/io.cpp
+@@ -15,6 +15,9 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#include <chrono>
++#include <mutex>
++#include <thread>
+ #include <io/device.h>
+ #include <io/functions.h>
+ #include <io/io.h>
+@@ -697,6 +700,27 @@ SceUID open_file(IOState &io, const char *path, const int flags, const SceMode m
+     return fd;
+ }
+ 
++// VITA_IO_MBPS=<n>: reads take as long as on a memory card that fast (one request at a time).
++// Some games depend on loads being slower than, say, the splash screens they show meanwhile.
++static void emulate_card_speed(size_t bytes) {
++    static const double bytes_per_us = [] {
++        const char *e = getenv("VITA_IO_MBPS");
++        return e ? atof(e) : 0.0;
++    }();
++    if (bytes_per_us <= 0 || bytes == 0)
++        return;
++    using clock = std::chrono::steady_clock;
++    static std::mutex mutex;
++    static clock::time_point free_at;
++    clock::time_point done;
++    {
++        std::lock_guard lock(mutex);
++        done = std::max(free_at, clock::now()) + std::chrono::microseconds(static_cast<int64_t>(bytes / bytes_per_us));
++        free_at = done;
++    }
++    std::this_thread::sleep_until(done);
++}
++
+ int read_file(void *data, IOState &io, const SceUID fd, const SceSize size, const char *export_name) {
+     assert(data != nullptr);
+     assert(size >= 0);
+@@ -709,6 +733,7 @@ int read_file(void *data, IOState &io, const SceUID fd, const SceSize size, cons
+         if (!(file->get_open_mode() & SCE_O_RDONLY))
+             return IO_ERROR(SCE_ERROR_ERRNO_EACCES);
+         const auto read = file->read(data, 1, size);
++        emulate_card_speed(read);
+         LOG_TRACE_IF(log_file_op && log_file_read, "{}: Reading {} bytes of fd {}", export_name, read, log_hex(fd));
+         return static_cast<int>(read);
+     }
+@@ -907,6 +932,7 @@ SceSSize pread_file(IOState &io, SceUID fd, void *data, SceSize size, SceOff off
+         return IO_ERROR(SCE_ERROR_ERRNO_EINVAL);
+     const SceOff read = file->read(data, 1, size);
+     file->seek(pos, SCE_SEEK_SET);
++    emulate_card_speed(static_cast<size_t>(std::max<SceOff>(read, 0)));
+     LOG_TRACE_IF(log_file_op && log_file_read, "{}: Reading {} bytes of fd {} at {}", export_name, read, log_hex(fd), log_hex(offset));
+     return static_cast<SceSSize>(read);
+ }
+diff --git a/vita3k/kernel/include/kernel/thread/thread_state.h b/vita3k/kernel/include/kernel/thread/thread_state.h
+index 5c81f63..86b0856 100644
+--- a/vita3k/kernel/include/kernel/thread/thread_state.h
++++ b/vita3k/kernel/include/kernel/thread/thread_state.h
+@@ -363,6 +363,9 @@ private:
+     bool finish_run(std::unique_lock<std::mutex> &lock);
+     // Calls the guest's data abort handler with the abort context on the stack, without thread_mutex held
+     void dispatch_abort(Address fault_addr);
++    // The import of nid run in place from recompiled code, then the holds; false when the thread ends
++    bool run_inline_import(uint32_t nid);
++    bool run_inline_hold();
+     // Unlists cb and removes its UID, with thread_mutex held
+     void close_callback(Callback &cb);
+     // Runs the thread's event handlers for type in registration order, releasing thread_mutex
+diff --git a/vita3k/kernel/src/kernel.cpp b/vita3k/kernel/src/kernel.cpp
+index da99869..1bf1ffd 100644
+--- a/vita3k/kernel/src/kernel.cpp
++++ b/vita3k/kernel/src/kernel.cpp
+@@ -105,10 +105,14 @@ bool KernelState::init(MemState &mem, const CallImportFunc &call_import, bool cp
+     this->cpu_opt = cpu_opt;
+ 
+     // Generate halt instruction (NOP + WFI)
+-    halt_instruction = alloc_block(mem, 4, "halt_instruction");
++    // A second one at +8 is where the calls the recompiled code makes on Dynarmic return. A halt
++    // leaves the PC after its WFI, so the two halt at +4 and +12.
++    halt_instruction = alloc_block(mem, 16, "halt_instruction");
+     const auto halt_ptr = halt_instruction.get_ptr<uint16_t>().get(mem);
+-    halt_ptr[0] = arm::THUMB_NOP;
++    for (int i = 0; i < 8; i++)
++        halt_ptr[i] = arm::THUMB_NOP;
+     halt_ptr[1] = arm::THUMB_WFI;
++    halt_ptr[5] = arm::THUMB_WFI;
+ 
+     return true;
+ }
+@@ -176,6 +180,7 @@ ThreadStateRef KernelState::create_thread(MemState &mem, const char *name, Ptr<c
+         return nullptr;
+     // A guest function the kernel calls returns to the halt instruction, in Thumb mode
+     cpu->return_pc = halt_instruction.get() | arm::THUMB_BIT;
++    cpu->fallback_return_pc = (halt_instruction.get() + 8) | arm::THUMB_BIT;
+     cpu->set_log_code(debugger.watch_code);
+     cpu->set_log_mem(debugger.watch_memory);
+     ThreadStateRef thread = Ref<ThreadState>::make(id, *this, mem, std::move(cpu), name, entry_point.address(), init_priority, affinity_mask, stack_size, attr);
+diff --git a/vita3k/kernel/src/load_self.cpp b/vita3k/kernel/src/load_self.cpp
+index 84b62e3..9bea61e 100644
+--- a/vita3k/kernel/src/load_self.cpp
++++ b/vita3k/kernel/src/load_self.cpp
+@@ -593,10 +593,9 @@ SceUID load_self(KernelState &kernel, MemState &mem, const void *self, const std
+             return -1;
+         }
+ 
+-        if (self_path == "app0:sce_module/steroid.suprx") {
+-            LOG_CRITICAL("You're trying to load a vitamin dump. It is not supported.");
+-            return -1;
+-        }
++        // PSVita Recomp Studio: Vitamin dumps load their decrypted modules with steroid.suprx
++        if (self_path == "app0:sce_module/steroid.suprx")
++            LOG_WARN("Loading a Vitamin dump's steroid.suprx");
+     }
+ 
+     const uint8_t *const elf_bytes = is_self ? (image_bytes + self_header.elf_offset) : image_bytes;
+diff --git a/vita3k/kernel/src/thread.cpp b/vita3k/kernel/src/thread.cpp
+index 3296763..89cba6e 100644
+--- a/vita3k/kernel/src/thread.cpp
++++ b/vita3k/kernel/src/thread.cpp
+@@ -137,6 +137,8 @@ ThreadState::ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUState
+     memset(tls.get_ptr<void>().get(mem), 0, SCE_KERNEL_TLS_SIZE + kernel.tls_msize);
+ 
+     tls_slot(TLS_THREAD_ID) = id;
++    this->cpu->inline_import = [this](uint32_t nid) { return run_inline_import(nid); };
++    this->cpu->inline_hold = [this] { return run_inline_hold(); };
+     tls_slot(TLS_SP_TOP) = stack.get() + this->stack_size;
+     tls_slot(TLS_SP_BOTTOM) = stack.get();
+     // The console gives each thread a word from its MT19937. One fixed word keeps runs repeatable.
+@@ -350,6 +352,23 @@ bool ThreadState::finish_run(std::unique_lock<std::mutex> &lock) {
+     return true;
+ }
+ 
++bool ThreadState::run_inline_import(uint32_t nid) {
++    cpu->write_call_result(kernel.call_import(*cpu, nid, id));
++    cpu->clear_exclusive();
++    if (const std::optional<Address> fault = cpu->take_abort())
++        dispatch_abort(*fault);
++    std::unique_lock<std::mutex> lock(thread_mutex);
++    stopped_after_kernel_call = true;
++    stop_for_holds(lock);
++    return !exiting();
++}
++
++bool ThreadState::run_inline_hold() {
++    std::unique_lock<std::mutex> lock(thread_mutex);
++    stop_for_holds(lock);
++    return !exiting();
++}
++
+ std::optional<uint32_t> ThreadState::run_guest(std::unique_lock<std::mutex> &lock, bool from_kernel_call) {
+     // Guest code runs with this CPU as the current CPU state, and a nested call puts the outer one
+     // back when it returns
+diff --git a/vita3k/modules/SceCommonDialog/SceCommonDialog.cpp b/vita3k/modules/SceCommonDialog/SceCommonDialog.cpp
+index 852ab5e..dc96065 100644
+--- a/vita3k/modules/SceCommonDialog/SceCommonDialog.cpp
++++ b/vita3k/modules/SceCommonDialog/SceCommonDialog.cpp
+@@ -224,6 +224,9 @@ EXPORT(int, sceImeDialogInit, const Ptr<SceImeDialogParam> param) {
+     emuenv.common_dialog.status = SCE_COMMON_DIALOG_STATUS_RUNNING;
+     emuenv.common_dialog.type = IME_DIALOG;
+ 
++    // scripted input can't type: give it a name to confirm
++    if (text.empty() && getenv("VITA_AUTO_INPUT"))
++        text = std::u16string(u"PLAYER").substr(0, p->maxTextLength);
+     emuenv.common_dialog.ime.status = SCE_IME_DIALOG_BUTTON_NONE;
+     snprintf(emuenv.common_dialog.ime.title, sizeof(emuenv.common_dialog.ime.title), "%s", string_utils::utf16_to_utf8(title).c_str());
+     snprintf(emuenv.common_dialog.ime.text, sizeof(emuenv.common_dialog.ime.text), "%s", string_utils::utf16_to_utf8(text).c_str());
+diff --git a/vita3k/modules/SceProcessmgr/SceProcessmgr.cpp b/vita3k/modules/SceProcessmgr/SceProcessmgr.cpp
+index b830a39..83f991c 100644
+--- a/vita3k/modules/SceProcessmgr/SceProcessmgr.cpp
++++ b/vita3k/modules/SceProcessmgr/SceProcessmgr.cpp
+@@ -17,7 +17,9 @@
+ 
+ #include "SceProcessmgr.h"
+ 
++#include <cpu/state.h>
+ #include <io/functions.h>
++#include <util/log.h>
+ #include <kernel/state.h>
+ #include <rtc/rtc.h>
+ 
+@@ -101,6 +103,20 @@ EXPORT(int, sceKernelCDialogSetLeaseLimit) {
+ 
+ EXPORT(int, sceKernelCallAbortHandler, uint32_t param1, uint32_t param2) {
+     TRACY_FUNC(sceKernelCallAbortHandler, param1, param2);
++    // where the game aborted: the return addresses on its stack
++    if (const auto thread = emuenv.kernel.get_thread(thread_id)) {
++        const Address sp = thread->cpu->get_sp();
++        std::string trace;
++        for (Address a = sp & ~3u; a < sp + 0x800 && is_valid_addr(emuenv.mem, a + 3); a += 4) {
++            const uint32_t v = *Ptr<uint32_t>(a).get(emuenv.mem);
++            if ((v & 1) && v > 0x80000010 && v < 0x90000000 && is_valid_addr(emuenv.mem, v - 5)) {
++                const uint16_t h1 = *Ptr<uint16_t>(v - 5).get(emuenv.mem), h2 = *Ptr<uint16_t>(v - 3).get(emuenv.mem);
++                if (((h1 & 0xF800) == 0xF000 && (h2 & 0xC000) == 0xC000) || (h2 & 0xFF87) == 0x4780)
++                    trace += fmt::format(" {:08X}", v);
++            }
++        }
++        LOG_ERROR("The game aborts (0x{:X}); stack:{}", param1, trace);
++    }
+     return UNIMPLEMENTED();
+ }
+ 
+diff --git a/vita3k/modules/module_parent.cpp b/vita3k/modules/module_parent.cpp
+index e04e061..ad1f10f 100644
+--- a/vita3k/modules/module_parent.cpp
++++ b/vita3k/modules/module_parent.cpp
+@@ -15,6 +15,8 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#include <mutex>
++#include <cstdio>
+ #include "io/functions.h"
+ #include "io/io.h"
+ 
+@@ -161,7 +163,22 @@ CallResult call_import(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, SceUID
+         log_import_call('H', nid, thread_id, hle_nid_blacklist, lr);
+     }
+     const ImportFn *fn = resolve_import(nid);
+-    if (fn)
++    // PSVita Recomp Studio: VITA_TRACE_IMPORTS=<file> logs every system call with its arguments
++    // and result, to compare a recompiled run with an emulator-only one
++    static FILE *trace = [] {
++        const char *p = getenv("VITA_TRACE_IMPORTS");
++        return p && *p ? fopen(p, "w") : nullptr;
++    }();
++    if (trace) {
++        static std::mutex trace_mutex;
++        const uint32_t a0 = cpu.get_reg(0), a1 = cpu.get_reg(1), a2 = cpu.get_reg(2), a3 = cpu.get_reg(3), lr = cpu.get_lr(), sp = cpu.get_sp();
++        const CallResult r = fn ? (*fn)(emuenv, cpu, thread_id) : CallResult{ .regs = { 0 }, .count = 1 };
++        const std::lock_guard<std::mutex> lock(trace_mutex);
++        fprintf(trace, "%d %08X %s r0=%08X r1=%08X r2=%08X r3=%08X lr=%08X sp=%08X -> %08X\n", thread_id, nid, import_name(nid), a0, a1, a2, a3, lr, sp, r.regs[0]);
++        fflush(trace);
++        if (fn)
++            return r;
++    } else if (fn)
+         return (*fn)(emuenv, cpu, thread_id);
+ 
+     if (!emuenv.missing_nids.contains(nid) || LOG_UNK_NIDS_ALWAYS) {
+diff --git a/vita3k/sdl-frontend/src/session.cpp b/vita3k/sdl-frontend/src/session.cpp
+index 4c00f99..88c28bc 100644
+--- a/vita3k/sdl-frontend/src/session.cpp
++++ b/vita3k/sdl-frontend/src/session.cpp
+@@ -278,6 +278,8 @@ int run(EmuEnvState &emuenv, app::AppSessionController &session, AppLaunchReques
+             }
+         } else if (emuenv.backend_renderer == renderer::Backend::Vulkan) {
+             window_flags |= SDL_WINDOW_VULKAN;
++        if (getenv("VITA_HIDDEN")) // no window on screen (unattended tests)
++            window_flags |= SDL_WINDOW_HIDDEN;
+         }
+ 
+         SDL_PropertiesID window_props = SDL_CreateProperties();
+@@ -357,7 +359,15 @@ int run(EmuEnvState &emuenv, app::AppSessionController &session, AppLaunchReques
+         app::LaunchRuntimeMetrics runtime_metrics{};
+ 
+         bool running = !pending_launch_request.has_value();
++        // PSVita Recomp Studio: VITA_SHOT_EVERY=<seconds> saves a screenshot that often (tests)
++        const char *shot_env = getenv("VITA_SHOT_EVERY");
++        const uint64_t shot_every_ms = shot_env ? static_cast<uint64_t>(atof(shot_env) * 1000) : 0;
++        uint64_t next_shot_ms = SDL_GetTicks() + shot_every_ms;
+         while (running) {
++            if (shot_every_ms && SDL_GetTicks() >= next_shot_ms) {
++                take_screenshot(emuenv);
++                next_shot_ms += shot_every_ms;
++            }
+             SDL_Event event;
+             while (SDL_PollEvent(&event)) {
+                 switch (event.type) {
+diff --git a/vita3k/touch/src/touch.cpp b/vita3k/touch/src/touch.cpp
+index d5f198a..4881be7 100644
+--- a/vita3k/touch/src/touch.cpp
++++ b/vita3k/touch/src/touch.cpp
+@@ -28,6 +28,12 @@
+ #include <SDL3/SDL_events.h>
+ 
+ #include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <sstream>
++#include <string>
++#include <vector>
+ #include <cstring>
+ #include <mutex>
+ 
+@@ -130,6 +136,31 @@ static SceTouchData recover_touchpad_events(const EmuEnvState &emuenv) {
+     return touch_data;
+ }
+ 
++// VITA_AUTO_INPUT items "<seconds>:touch@<x>x<y>" (960x544 screen): a 0.25 s touch there
++static bool auto_touch(float &x, float &y) {
++    struct Touch { double at; float x, y; };
++    static const auto start = std::chrono::steady_clock::now();
++    static const std::vector<Touch> touches = [] {
++        std::vector<Touch> v;
++        const char *env = getenv("VITA_AUTO_INPUT");
++        std::stringstream items(env ? env : "");
++        for (std::string item; std::getline(items, item, ',');) {
++            Touch t{};
++            if (sscanf(item.c_str(), "%lf:touch@%fx%f", &t.at, &t.x, &t.y) == 3)
++                v.push_back(t);
++        }
++        return v;
++    }();
++    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++    for (const Touch &t : touches)
++        if (now >= t.at && now < t.at + 0.25) {
++            x = t.x;
++            y = t.y;
++            return true;
++        }
++    return false;
++}
++
+ void touch_vsync_update(EmuEnvState &emuenv) {
+     auto &touch = emuenv.touch;
+     std::chrono::time_point<std::chrono::steady_clock> ts = std::chrono::steady_clock::now();
+@@ -169,6 +200,19 @@ void touch_vsync_update(EmuEnvState &emuenv) {
+             memset(data, 0, sizeof(SceTouchData));
+             data->timeStamp = timestamp;
+ 
++            float auto_x, auto_y;
++            if (port == SCE_TOUCH_PORT_FRONT && auto_touch(auto_x, auto_y)) {
++                if (!touch.is_touched[port]) {
++                    touch.curr_touch_id[port] = (touch.curr_touch_id[port] + 1) % 128;
++                    touch.is_touched[port] = true;
++                }
++                data->report[0].x = to_panel_units(auto_x / 960.0f, 1920);
++                data->report[0].y = to_panel_units(auto_y / 544.0f, 1088);
++                data->report[0].id = touch.curr_touch_id[port];
++                data->reportNum = 1;
++                continue;
++            }
++
+             const bool pressed = (port == SCE_TOUCH_PORT_BACK) ? right : left;
+             if (pressed && allow_mouse_touch) {
+                 if (!touch.is_touched[port]) {

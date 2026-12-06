@@ -1,0 +1,6 @@
+source/target/
+source/vita3k/
+Projects/
+/vita-recomp-studio
+*.vpk
+*.so

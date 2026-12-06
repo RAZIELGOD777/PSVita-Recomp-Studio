@@ -1,0 +1,14 @@
+[package]
+name = "vita-recomp-studio"
+version.workspace = true
+edition.workspace = true
+description = "PSVita Recomp Studio: decompile a PS Vita game with Ghidra, recompile its ARM code to native C, play it on a Vita3K-based runtime"
+
+[[bin]]
+name = "vita-recomp-studio"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "=0.31.1"
+rfd = "0.15"
+serde_json = { version = "1", features = ["preserve_order"] }
