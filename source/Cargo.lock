@@ -3277,6 +3277,7 @@ name = "vita-recomp-studio"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "image",
  "rfd",
  "serde_json",
 ]

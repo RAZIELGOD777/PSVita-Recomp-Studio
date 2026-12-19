@@ -106,6 +106,7 @@ pub fn read_info(p: &Path) -> Option<serde_json::Value> {
 }
 
 /// What the project has done so far
+#[derive(Clone, Copy, Default)]
 pub struct State {
     pub imported: bool,
     pub decompiled: bool,
