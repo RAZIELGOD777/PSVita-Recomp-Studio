@@ -21,12 +21,12 @@ pub enum Msg {
 }
 
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// The Studio folder: the binary sits in it, next to tools/, source/ and Projects/
 pub fn studio_dir() -> PathBuf {
-    let exe = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+    let exe = std::env::current_exe().ok().and_then(|p| crate::plat::real(&p).ok());
     if let Some(d) = exe.as_ref().and_then(|p| p.parent()) {
         if d.join("tools").exists() {
             return d.to_path_buf();
@@ -44,7 +44,7 @@ pub fn vita3k() -> PathBuf {
     studio_dir().join("source/vita3k/build/bin/Vita3K")
 }
 pub fn vitarecomp() -> PathBuf {
-    studio_dir().join("source/target/release/vitarecomp")
+    studio_dir().join(if cfg!(windows) { "source/target/release/vitarecomp.exe" } else { "source/target/release/vitarecomp" })
 }
 pub fn vita3k_data() -> PathBuf {
     home().join(".local/share/Vita3K/Vita3K")
@@ -61,13 +61,14 @@ fn newest_in(dir: &Path, prefix: &str, marker: &str) -> Option<PathBuf> {
 }
 /// Ghidra 12+: GHIDRA_HOME / GHIDRA_INSTALL_DIR, else the newest ~/.local/opt/ghidra_*, /opt/ghidra*, or the distro package
 pub fn ghidra_home() -> PathBuf {
-    let marker = "support/analyzeHeadless";
+    let marker = &format!("support/{}", crate::plat::HEADLESS);
     for v in ["GHIDRA_HOME", "GHIDRA_INSTALL_DIR"] {
         if let Some(d) = std::env::var_os(v).map(PathBuf::from).filter(|d| d.join(marker).exists()) {
             return d;
         }
     }
-    newest_in(&home().join(".local/opt"), "ghidra_", marker)
+    crate::plat::ghidra_dirs().into_iter().next()
+        .or_else(|| newest_in(&home().join(".local/opt"), "ghidra_", marker))
         .or_else(|| newest_in(Path::new("/opt"), "ghidra", marker))
         .or_else(|| Some(PathBuf::from("/usr/share/ghidra")).filter(|d| d.join(marker).exists()))
         .or_else(|| Some(PathBuf::from("/opt/ghidra")).filter(|d| d.join(marker).exists()))
@@ -75,7 +76,7 @@ pub fn ghidra_home() -> PathBuf {
 }
 /// a JDK for Ghidra: JAVA_HOME, else the newest ~/.local/opt/jdk-*; None = the system's java
 pub fn java_home() -> Option<PathBuf> {
-    std::env::var_os("JAVA_HOME").map(PathBuf::from).filter(|d| d.join("bin/java").exists())
+    std::env::var_os("JAVA_HOME").map(PathBuf::from).filter(|d| d.join("bin/java").exists() || d.join("bin/java.exe").exists())
         .or_else(|| newest_in(&home().join(".local/opt"), "jdk", "bin/java"))
 }
 /// Ghidra's memory: 20 GB, or half of this PC's memory when that is less
@@ -93,7 +94,7 @@ fn ensure_nid_db(tx: &Sender<Msg>) -> Result<(), String> {
     let dir = nid_db().parent().unwrap().to_path_buf();
     let _ = tx.send(Msg::Line("Downloading the vitasdk function names (vita-headers, once)".into(), Kind::Info));
     let _ = std::fs::create_dir_all(dir.parent().unwrap());
-    let ok = Command::new("git").args(["clone", "--depth", "1", "https://github.com/vitasdk/vita-headers.git"]).arg(&dir)
+    let ok = crate::plat::cmd("git").args(["clone", "--depth", "1", "https://github.com/vitasdk/vita-headers.git"]).arg(&dir)
         .stdin(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
     if !ok || !nid_db().exists() {
         return Err("Could not download vita-headers (needs git and the internet).".into());
@@ -163,7 +164,14 @@ fn unzip_one(vpk: &Path, name: &str) -> Result<Vec<u8>, String> {
     if vpk.is_dir() {
         return std::fs::read(vpk.join(name)).map_err(|e| format!("{name} in {}: {e}", vpk.display()));
     }
-    let out = Command::new("unzip").arg("-p").arg(vpk).arg(name).output().map_err(|e| format!("unzip: {e}"))?;
+    // Windows has no unzip; Python is needed there anyway
+    let out = if cfg!(windows) {
+        crate::plat::cmd(crate::plat::PYTHON)
+            .args(["-I", "-c", "import sys,zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))"])
+            .arg(vpk).arg(name).output()
+    } else {
+        crate::plat::cmd("unzip").arg("-p").arg(vpk).arg(name).output()
+    }.map_err(|e| format!("unzip: {e}"))?;
     if !out.status.success() || out.stdout.is_empty() {
         return Err(format!("{name} isn't in {}", vpk.display()));
     }
@@ -228,12 +236,14 @@ pub fn import(vpk: &Path, projects: &Path, tx: &Sender<Msg>) -> Result<PathBuf, 
     let info = serde_json::json!({ "title": title, "title_id": id, "vpk": vpk.display().to_string() });
     std::fs::write(dir.join("project.json"), serde_json::to_string_pretty(&info).unwrap()).map_err(|e| e.to_string())?;
     let app = vita3k_data().join("ux0/app").join(&id);
-    if app.join("eboot.bin").exists() {
+    if cfg!(windows) {
+        // only Play needs the game inside Vita3K
+    } else if app.join("eboot.bin").exists() {
         say(format!("{id} is already installed in Vita3K"), Kind::Info);
     } else {
         say(format!("Installing {id} into {}", app.display()), Kind::Info);
         std::fs::create_dir_all(&app).map_err(|e| e.to_string())?;
-        let st = Command::new("unzip").arg("-q").arg("-o").arg(vpk).arg("-d").arg(&app).status().map_err(|e| e.to_string())?;
+        let st = crate::plat::cmd("unzip").arg("-q").arg("-o").arg(vpk).arg("-d").arg(&app).status().map_err(|e| e.to_string())?;
         if !st.success() {
             return Err("unzip of the VPK failed".into());
         }
@@ -243,7 +253,7 @@ pub fn import(vpk: &Path, projects: &Path, tx: &Sender<Msg>) -> Result<PathBuf, 
 }
 
 fn ghidra_cmd(project: &Path) -> Command {
-    let mut c = Command::new(ghidra_home().join("support/analyzeHeadless"));
+    let mut c = crate::plat::cmd(ghidra_home().join("support").join(crate::plat::HEADLESS));
     if let Some(j) = java_home() {
         c.env("JAVA_HOME", j);
     }
@@ -269,20 +279,20 @@ pub fn decompile(p: &Path, tx: &Sender<Msg>) -> Result<PathBuf, String> {
     let say = |s: String, k: Kind| {
         let _ = tx.send(Msg::Line(s, k));
     };
-    if !ghidra_home().join("support/analyzeHeadless").exists() {
+    if !ghidra_home().join("support").join(crate::plat::HEADLESS).exists() {
         return Err("Ghidra 12 or newer was not found: unpack it into ~/.local/opt (or set GHIDRA_HOME), with a JDK 21+ (JAVA_HOME or ~/.local/opt/jdk-*).".into());
     }
-    if !Command::new("python3").args(["-c", "import yaml"]).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false) {
-        return Err("Python's yaml module is missing: install python-yaml (Arch) or python3-yaml (Ubuntu/Fedora).".into());
+    if !crate::plat::cmd(crate::plat::PYTHON).args(["-c", "import yaml"]).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false) {
+        return Err("Python's yaml module is missing: install python-yaml (Arch), python3-yaml (Ubuntu/Fedora) or, on Windows, run: python -m pip install pyyaml".into());
     }
     ensure_nid_db(tx)?;
-    if let Some(c) = p.canonicalize().unwrap_or_else(|_| p.to_path_buf()).components()
+    if let Some(c) = crate::plat::real(&p).unwrap_or_else(|_| p.to_path_buf()).components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned()).find(|c| c.starts_with('.') && c != "." && c != "..")
     {
         return Err(format!("Ghidra cannot use a project inside a hidden folder ({c}): move the Studio to a folder without a leading dot."));
     }
     say("Converting eboot.bin to ELF and naming the system imports".into(), Kind::Info);
-    let mut c = Command::new("python3");
+    let mut c = crate::plat::cmd(crate::plat::PYTHON);
     c.arg(tools().join("vita_self2elf.py")).arg(p.join("eboot.bin")).arg(p.join("eboot.elf")).arg(p.join("symbols.tsv")).arg(nid_db());
     run_logged(c, tx, &p.join("logs/self2elf.log"), |_| Some(Kind::Info))?;
     let _ = tx.send(Msg::Progress(0.05));
@@ -322,11 +332,15 @@ pub fn build(p: &Path, workers: usize, tx: &Sender<Msg>) -> Result<PathBuf, Stri
         }
     }
     say("Recompiling p-code to C".into(), Kind::Info);
-    let mut c = Command::new(vitarecomp());
+    let mut c = crate::plat::cmd(vitarecomp());
     c.arg(p.join("pcode/pcode.bin")).arg(p.join("symbols.tsv")).arg(&out);
     run_logged(c, tx, &p.join("logs/recomp.log"), |l| {
         if l.starts_with("recompiled") || l.starts_with("skipped") || l.starts_with("functions") || l.starts_with("instructions") { Some(Kind::Info) } else { None }
     })?;
+    if cfg!(windows) {
+        say("The game's code as C is in the project's recomp folder. Building and playing it needs the Linux version of the Studio.".into(), Kind::Ok);
+        return Ok(p.to_path_buf());
+    }
     let _ = tx.send(Msg::Progress(0.2));
     let mk = format!(
         "CFLAGS=-O1 -fPIC -fno-strict-aliasing -ffp-contract=off -w -I\"{}\" -I.\nSRCS=$(wildcard f_*.c) table.c\nlibgame.so: $(SRCS:.c=.o)\n\tclang -shared -o $@ $^ -lm\n%.o: %.c\n\ttimeout 240 clang $(CFLAGS) -c $< -o $@ || {{ echo \"$<: optimizing takes too long, compiling unoptimized\"; find . -maxdepth 1 -name '$*-*.o.tmp' -delete; clang $(CFLAGS) -O0 -c $< -o $@; }}\n",
@@ -334,9 +348,9 @@ pub fn build(p: &Path, workers: usize, tx: &Sender<Msg>) -> Result<PathBuf, Stri
     );
     std::fs::write(out.join("Makefile"), mk).map_err(|e| e.to_string())?;
     // objects from an older generation must go: the function bodies changed
-    let _ = Command::new("sh").arg("-c").arg("rm -f *.o libgame.so").current_dir(&out).status();
+    let _ = crate::plat::cmd("sh").arg("-c").arg("rm -f *.o libgame.so").current_dir(&out).status();
     say(format!("Compiling the C with clang ({workers} at a time)"), Kind::Info);
-    let mut c = Command::new("make");
+    let mut c = crate::plat::cmd("make");
     c.arg(format!("-j{workers}")).arg("-s").current_dir(&out);
     run_logged(c, tx, &p.join("logs/build.log"), |l| if l.contains("error") { Some(Kind::Err) } else if l.contains("unoptimized") { Some(Kind::Warn) } else { None })?;
     if !out.join("libgame.so").exists() {
@@ -371,7 +385,10 @@ pub fn learn(p: &Path, workers: usize, tx: &Sender<Msg>) -> Result<PathBuf, Stri
     let _ = std::fs::remove_dir_all(&bak);
     std::fs::create_dir_all(&bak).map_err(|e| e.to_string())?;
     let cp = |from: &Path, to: &Path| -> Result<(), String> {
-        let st = Command::new("cp").arg("-a").arg(from).arg(to).status().map_err(|e| e.to_string())?;
+        if cfg!(windows) {
+            return copy_tree(from, &to.join(from.file_name().unwrap_or_default())).map_err(|e| format!("can't copy {}: {e}", from.display()));
+        }
+        let st = crate::plat::cmd("cp").arg("-a").arg(from).arg(to).status().map_err(|e| e.to_string())?;
         if st.success() { Ok(()) } else { Err(format!("can't copy {}", from.display())) }
     };
     cp(&p.join("ghidra"), &bak)?;
@@ -400,11 +417,14 @@ pub fn learn(p: &Path, workers: usize, tx: &Sender<Msg>) -> Result<PathBuf, Stri
 
 /// Play: the Vita3K runtime with the recompiled library
 pub fn play(p: &Path, info: &serde_json::Value, recomp: bool) -> Result<std::process::Child, String> {
+    if cfg!(windows) {
+        return Err("Playing works only in the Linux version of the Studio for now (its Vita3K runtime is Linux only). Decompiling and the C export work on Windows too.".into());
+    }
     let id = info["title_id"].as_str().ok_or("project.json has no title_id")?;
     if !vita3k().exists() {
         return Err(format!("Vita3K is not built yet: run {} once (about 20 minutes)", tools().join("setup-vita3k.sh").display()));
     }
-    let mut c = Command::new(vita3k());
+    let mut c = crate::plat::cmd(vita3k());
     c.arg("--frontend").arg("sdl").arg("-r").arg(id);
     if recomp && p.join("recomp/libgame.so").exists() {
         c.env("VITA_RECOMP_LIB", p.join("recomp/libgame.so"));
@@ -439,6 +459,9 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 /// library, a launcher script) plus an applications-menu entry. The game data stays in Vita3K's ux0.
 pub fn export(p: &Path, tx: &Sender<Msg>) -> Result<PathBuf, String> {
     let say = |s: String, k: Kind| { let _ = tx.send(Msg::Line(s, k)); };
+    if cfg!(windows) {
+        return Err("Playing works only in the Linux version of the Studio for now (its Vita3K runtime is Linux only). Decompiling and the C export work on Windows too.".into());
+    }
     let info = read_info(p).ok_or("no project.json")?;
     let id = info["title_id"].as_str().ok_or("project.json has no title_id")?.to_string();
     let title = info["title"].as_str().unwrap_or(&id).to_string();
@@ -475,8 +498,11 @@ export VITA_RECOMP_LIB="$D/libgame.so"
     );
     let sp = out.join("play.sh");
     std::fs::write(&sp, script).map_err(|e| e.to_string())?;
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(&sp, std::fs::Permissions::from_mode(0o755));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&sp, std::fs::Permissions::from_mode(0o755));
+    }
     let apps = home().join(".local/share/applications");
     let _ = std::fs::create_dir_all(&apps);
     let desk = format!(

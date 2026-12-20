@@ -1,6 +1,8 @@
 //! PSVita Recomp Studio: import a PS Vita game (VPK), decompile it with Ghidra, recompile its
 //! ARM code to native C, and play it with the Vita3K-based runtime.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod plat;
 mod jobs;
 
 use std::collections::HashMap;
@@ -182,13 +184,13 @@ fn setup_fonts(ctx: &egui::Context) {
     }
     // a bold family for headings; without Noto it is the regular font
     let mut b = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    if let Some(f) = load(&format!("{noto}NotoSans-Bold.ttf")) {
+    if let Some(f) = load(&format!("{noto}NotoSans-Bold.ttf")).or_else(|| load(crate::plat::WIN_BOLD)) {
         fonts.font_data.insert("sans-bold".into(), f);
         b.insert(0, "sans-bold".into());
     }
     fonts.families.insert(bold(), b);
     // symbols (● ▶ → ■ ⤓ …) the text fonts lack, tried last
-    for (name, file) in [("sym-dejavu", "/usr/share/fonts/TTF/DejaVuSans.ttf"), ("sym-noto", "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf")] {
+    for (name, file) in [("sym-dejavu", "/usr/share/fonts/TTF/DejaVuSans.ttf"), ("sym-noto", "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf"), ("sym-win", crate::plat::WIN_SYMBOLS)] {
         if let Some(f) = load(file) {
             fonts.font_data.insert(name.into(), f);
             for fam in [FontFamily::Proportional, bold(), FontFamily::Monospace] {
@@ -662,7 +664,7 @@ impl App {
                         self.play(true);
                     }
                     if ui.add(ghost("Open folder")).on_hover_text("Open the project folder").clicked() {
-                        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+                        crate::plat::open(path);
                     }
                     if ui.add_enabled(self.game.is_none(), ghost("Emulator only")).on_hover_text("Play without the recompiled code, on Vita3K's CPU emulator").clicked() {
                         self.play(false);
@@ -1057,6 +1059,7 @@ fn cli(args: &[String]) -> Option<i32> {
 }
 
 fn main() -> eframe::Result {
+    plat::attach_console();
     let args: Vec<String> = std::env::args().collect();
     if let Some(code) = cli(&args) {
         std::process::exit(code);
